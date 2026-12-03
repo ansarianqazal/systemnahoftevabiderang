@@ -1,0 +1,452 @@
+
+#include <LiquidCrystal.h>
+#include "HX711.h"
+#include <ESP32Servo.h>
+
+// LCD
+LiquidCrystal lcd(21, 22, 5, 17, 16, 4);
+
+// Buttons
+#define BTN_START 18
+#define BTN_STOP 19
+#define BTN_DOOR 23
+#define BTN_PROGRAM 27
+
+// Weight Sensor
+#define HX_DT 32
+#define HX_SCK 33
+
+// Water Sensor
+#define WATER_SENSOR 34
+
+// LEDs
+#define LED_WATER 25
+#define LED_WASH 26
+#define LED_DRAIN 14
+#define LED_SPIN 13
+
+// Servo and Buzzer
+#define SERVO_PIN 2
+#define BUZZER_PIN 15
+
+HX711 scale;
+Servo doorServo;
+
+// Washing Programs
+enum Program {
+  QUICK,
+  NORMAL,
+  HEAVY
+};
+
+Program selectedProgram = NORMAL;
+
+// Machine States
+enum State {
+  READY,
+  FILLING,
+  WASHING,
+  DRAINING,
+  SPINNING,
+  FINISHED,
+  EMERGENCY_STOPPED
+};
+
+State currentState = READY;
+
+// Door Status
+bool doorOpen = true;
+
+// Timers
+unsigned long stateStartTime = 0;
+unsigned long finishStartTime = 0;
+
+// Sensor Values
+float weight = 0;
+int waterLevel = 0;
+
+// Button Timers
+unsigned long lastButtonTime[4] = {0, 0, 0, 0};
+
+// Button Function
+bool buttonPressed(int pin, int index) {
+  if (digitalRead(pin) == LOW &&
+      millis() - lastButtonTime[index] > 250) {
+
+    lastButtonTime[index] = millis();
+    return true;
+  }
+
+  return false;
+}
+
+// Lock Door
+void lockDoor() {
+  doorServo.write(0);
+  doorOpen = false;
+}
+
+// Unlock Door
+void unlockDoor() {
+  doorServo.write(90);
+  doorOpen = true;
+}
+
+// Turn Off Outputs
+void turnOffOutputs() {
+  digitalWrite(LED_WATER, LOW);
+  digitalWrite(LED_WASH, LOW);
+  digitalWrite(LED_DRAIN, LOW);
+  digitalWrite(LED_SPIN, LOW);
+
+  noTone(BUZZER_PIN);
+}
+
+// Program Name
+String programName() {
+  if (selectedProgram == QUICK) return "Quick";
+  if (selectedProgram == NORMAL) return "Normal";
+  return "Heavy";
+}
+
+// LCD Function
+void showLCD(String first, String second) {
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print(first);
+
+  lcd.setCursor(0, 1);
+  lcd.print(second);
+}
+
+// Read Sensors
+void readSensors() {
+  if (scale.is_ready()) {
+    weight = scale.get_units(1);
+
+    if (weight < 0) {
+      weight = 0;
+    }
+  }
+
+  int raw = analogRead(WATER_SENSOR);
+  waterLevel = map(raw, 0, 4095, 0, 100);
+}
+
+// Washing Duration
+unsigned long washDuration() {
+  if (selectedProgram == QUICK) return 8000;
+  if (selectedProgram == NORMAL) return 15000;
+  return 22000;
+}
+
+// Spin Duration
+unsigned long spinDuration() {
+  if (selectedProgram == QUICK) return 8000;
+  if (selectedProgram == NORMAL) return 12000;
+  return 18000;
+}
+
+// START WASHING
+void startWashing() {
+
+  if (doorOpen) {
+    showLCD("Door is Open!", "Lock Door First");
+    tone(BUZZER_PIN, 1000, 500);
+    return;
+  }
+
+  if (weight > 5.0) {
+    showLCD("Over Weight!", "Reduce Clothes");
+    tone(BUZZER_PIN, 1000, 500);
+    return;
+  }
+
+  currentState = FILLING;
+  stateStartTime = millis();
+
+  lockDoor();
+
+  showLCD("Filling Water", "Please Wait");
+}
+
+// EMERGENCY STOP
+void stopWashing() {
+
+  // Turn off all outputs
+  turnOffOutputs();
+
+  // Enter independent emergency state
+  currentState = EMERGENCY_STOPPED;
+
+  stateStartTime = 0;
+
+  // Keep door locked if water remains
+  if (waterLevel < 10) {
+    unlockDoor();
+  } else {
+    lockDoor();
+  }
+
+  // Emergency alarm
+  tone(BUZZER_PIN, 1200, 700);
+
+  // Show emergency message
+  showLCD("EMERGENCY STOP",
+          "Water: " + String(waterLevel) + "%");
+}
+
+// SETUP
+void setup() {
+
+  Serial.begin(115200);
+
+  lcd.begin(16, 2);
+
+  pinMode(BTN_START, INPUT_PULLUP);
+  pinMode(BTN_STOP, INPUT_PULLUP);
+  pinMode(BTN_DOOR, INPUT_PULLUP);
+  pinMode(BTN_PROGRAM, INPUT_PULLUP);
+
+  pinMode(LED_WATER, OUTPUT);
+  pinMode(LED_WASH, OUTPUT);
+  pinMode(LED_DRAIN, OUTPUT);
+  pinMode(LED_SPIN, OUTPUT);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  doorServo.attach(SERVO_PIN);
+  unlockDoor();
+
+  scale.begin(HX_DT, HX_SCK);
+  scale.set_scale(420.0);
+
+  if (scale.is_ready()) {
+    scale.tare();
+  }
+
+  turnOffOutputs();
+
+  showLCD("Smart Washing", "Machine Ready");
+
+  delay(1500);
+}
+
+// MAIN LOOP
+void loop() {
+
+  readSensors();
+
+  // EMERGENCY STOP BUTTON
+  if (currentState != EMERGENCY_STOPPED &&
+      buttonPressed(BTN_STOP, 1)) {
+
+    stopWashing();
+    return;
+  }
+
+  // EMERGENCY STATE
+  // EMERGENCY STATE
+if (currentState == EMERGENCY_STOPPED) {
+
+  // Press START to reset emergency state
+  if (buttonPressed(BTN_START, 0)) {
+
+    currentState = READY;
+
+    stateStartTime = 0;
+
+    // Keep door locked if water remains
+    if (waterLevel < 10) {
+      unlockDoor();
+    } else {
+      lockDoor();
+    }
+
+    turnOffOutputs();
+
+    showLCD("Machine Ready", "Select Program");
+  }
+
+  return;
+}
+
+  // PROGRAM BUTTON
+  if (currentState == READY &&
+      buttonPressed(BTN_PROGRAM, 3)) {
+
+    selectedProgram =
+      (Program)((selectedProgram + 1) % 3);
+
+    showLCD("Program Changed", programName());
+  }
+
+  // DOOR BUTTON
+  if (currentState == READY &&
+      buttonPressed(BTN_DOOR, 2)) {
+
+    if (doorOpen) {
+
+      lockDoor();
+      showLCD("DOOR LOCKED", "Ready to Start");
+
+    } else if (waterLevel < 10) {
+
+      unlockDoor();
+      showLCD("DOOR UNLOCKED", "Ready");
+
+    } else {
+
+      showLCD("Water Inside!", "Cannot Unlock");
+    }
+  }
+
+  // START BUTTON
+  if (currentState == READY &&
+      buttonPressed(BTN_START, 0)) {
+
+    startWashing();
+  }
+
+  // DISPLAY WEIGHT AND WATER
+  if (currentState == READY) {
+
+    static unsigned long lastDisplay = 0;
+
+    if (millis() - lastDisplay >= 1000) {
+
+      lcd.setCursor(0, 0);
+      lcd.print("Weight:");
+      lcd.print(weight, 1);
+      lcd.print("kg   ");
+
+      lcd.setCursor(0, 1);
+      lcd.print("Water:");
+      lcd.print(waterLevel);
+      lcd.print("%       ");
+
+      lastDisplay = millis();
+    }
+  }
+
+  // WASHING PROCESS
+  switch (currentState) {
+
+    case READY:
+      break;
+
+    // WATER FILLING
+    case FILLING:
+
+      digitalWrite(LED_WATER, HIGH);
+
+      lcd.setCursor(0, 0);
+      lcd.print("Filling Water...");
+
+      lcd.setCursor(0, 1);
+      lcd.print("Level: ");
+      lcd.print(waterLevel);
+      lcd.print("%      ");
+
+      if (waterLevel >= 70) {
+
+        digitalWrite(LED_WATER, LOW);
+
+        currentState = WASHING;
+        stateStartTime = millis();
+
+        showLCD("Washing...", programName());
+      }
+
+      break;
+
+    // WASHING
+    case WASHING:
+
+      digitalWrite(LED_WASH, HIGH);
+
+      if (millis() - stateStartTime >= washDuration()) {
+
+        digitalWrite(LED_WASH, LOW);
+
+        currentState = DRAINING;
+        stateStartTime = millis();
+
+        showLCD("Draining Water", "Please Wait");
+      }
+
+      break;
+
+    // DRAINING
+    case DRAINING:
+
+      digitalWrite(LED_DRAIN, HIGH);
+
+      if (millis() - stateStartTime >= 4000) {
+
+        digitalWrite(LED_DRAIN, LOW);
+
+        currentState = SPINNING;
+        stateStartTime = millis();
+
+        showLCD("Spinning", "Please Wait");
+      }
+
+      break;
+
+    // SPINNING
+    case SPINNING:
+
+      digitalWrite(LED_SPIN, HIGH);
+
+      if (millis() - stateStartTime >= spinDuration()) {
+
+        digitalWrite(LED_SPIN, LOW);
+
+        currentState = FINISHED;
+        finishStartTime = millis();
+
+        turnOffOutputs();
+
+        tone(BUZZER_PIN, 1500, 1000);
+
+        showLCD("Wash Complete!", "Thank You");
+      }
+
+      break;
+
+    // FINISHED
+    case FINISHED:
+
+      if (millis() - finishStartTime >= 2000) {
+
+        turnOffOutputs();
+
+        currentState = READY;
+
+        if (waterLevel < 10) {
+          unlockDoor();
+          showLCD("Cycle Finished", "Door Unlocked");
+        } else {
+          lockDoor();
+          showLCD("Cycle Finished", "Water Inside!");
+        }
+      }
+
+      break;
+
+    case EMERGENCY_STOPPED:
+      break;
+  }
+
+  // SERIAL MONITOR
+  Serial.print("Weight: ");
+  Serial.print(weight);
+
+  Serial.print(" kg | Water: ");
+  Serial.print(waterLevel);
+
+  Serial.print("% | State: ");
+  Serial.println(currentState);
+}
